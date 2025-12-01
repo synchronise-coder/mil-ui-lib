@@ -406,79 +406,150 @@
             return enum_table
         end
 
+local function color3_to_hex(col)
+    if type(col) ~= "userdata" or not col.R then return nil end
+    local r = math.floor(col.R * 255 + 0.5)
+    local g = math.floor(col.G * 255 + 0.5)
+    local b = math.floor(col.B * 255 + 0.5)
+    return string.format("#%02x%02x%02x", r, g, b)
+end
+
 local config_holder
 
 function library:update_config_list()
-    if not config_holder then 
-        return 
+    if not config_holder then
+        return
     end
 
-    local list = {}
-
-    for _, file in ipairs(listfiles(library.directory .. "/configs")) do
-        -- Normalize slashes for both Windows & exploit paths
-        local name = file
-            :gsub("\\", "/")
-            :gsub(library.directory:gsub("\\","/") .. "/configs/", "")
-            :gsub("%.cfg$", "")
-
-        table.insert(list, name)
+    local cfg_dir = library.directory .. "/configs"
+    local files = {}
+    -- protect listfiles in case of errors
+    local ok, res = pcall(function() return listfiles(cfg_dir) end)
+    if not ok or type(res) ~= "table" then
+        -- no files or error reading folder; refresh with empty list
+        config_holder.refresh_options({})
+        return
     end
 
-    config_holder.refresh_options(list)
+    for _, file in ipairs(res) do
+        -- normalize slashes and extract filename without extension
+        local normalized = tostring(file):gsub("\\", "/")
+        -- match the final component, then strip .cfg (case-insensitive)
+        local name = normalized:match("([^/]+)$") or normalized
+        name = name:gsub("%.cfg$", ""):gsub("%.CFG$", "")
+        if name ~= "" then
+            table.insert(files, name)
+        end
+    end
+
+    -- optional: sort alphabetically for consistent UI
+    table.sort(files)
+
+    -- call UI refresh (defensive)
+    if config_holder.refresh_options then
+        config_holder.refresh_options(files)
+    end
 end
 
 
 function library:get_config()
     local Config = {}
 
-    for key, v in pairs(flags) do
-        if type(v) == "table" and v.key then
-            -- Keybind
+    for key, v in pairs(library.flags) do
+        -- keybind-like tables (they had .key, .active, .mode)
+        if type(v) == "table" and v.key ~= nil then
             Config[key] = {
                 active = v.active,
                 mode = v.mode,
                 key = tostring(v.key),
             }
 
-        elseif type(v) == "table" and v.Transparency and v.Color then
-            -- Color picker
+        -- color + transparency table
+        elseif type(v) == "table" and v.Transparency ~= nil and v.Color ~= nil then
+            local color_hex = color3_to_hex(v.Color)
+            -- if Color is already a string, keep as-is
+            if not color_hex and type(v.Color) == "string" then
+                color_hex = v.Color
+            end
+
             Config[key] = {
                 Transparency = v.Transparency,
-                Color = v.Color:ToHex(),
+                Color = color_hex or v.Color,
             }
 
+        -- plain userdata Color3 (not inside a table)
+        elseif type(v) == "userdata" and v.R and v.G and v.B then
+            Config[key] = color3_to_hex(v) or tostring(v)
+
         else
-            -- Normal value
+            -- attempt to store primitive values and simple tables
             Config[key] = v
         end
     end
 
-    return http_service:JSONEncode(Config)
+    local ok, encoded = pcall(function() return http_service:JSONEncode(Config) end)
+    if not ok then
+        -- fallback: try encode with a minimal-safe table (avoid breaking)
+        return "{}"
+    end
+    return encoded
 end
 
 
 function library:load_config(config_json)
-    local config = http_service:JSONDecode(config_json)
+    if type(config_json) ~= "string" then return end
 
-    for key, v in pairs(config) do
-        -- Skip internal names
+    local ok, config = pcall(function() return http_service:JSONDecode(config_json) end)
+    if not ok or type(config) ~= "table" then
+        return
+    end
+
+    for key, val in pairs(config) do
+        -- skip internal names
         if key == "config_name_list" then
-            continue
-        end
-
-        local fn = library.config_flags[key]
-        if not fn then
-            continue
-        end
-
-        if type(v) == "table" and v.Color and v.Transparency then
-            -- Color values
-            fn(hex(v.Color), v.Transparency)
-
+            -- do nothing (skip)
         else
-            -- Standard values & keybind tables
-            fn(v)
+            local setter = library.config_flags[key]
+            if type(setter) == "function" then
+                -- color + transparency object
+                if type(val) == "table" and val.Color ~= nil and val.Transparency ~= nil then
+                    -- try to handle hex like "#RRGGBB" or direct Color3
+                    local color_arg = val.Color
+                    if type(color_arg) == "string" then
+                        -- if existing helper 'hex' is available (alias to Color3.fromHex)
+                        -- use it; otherwise try to parse manually
+                        local ok2, col3 = pcall(function() return hex(color_arg) end)
+                        if ok2 and type(col3) == "userdata" then
+                            -- call setter with Color3 and transparency if it expects that shape
+                            pcall(function() setter(col3, val.Transparency) end)
+                        else
+                            -- try to parse "#RRGGBB" manually
+                            local r,g,b = color_arg:match("#(%x%x)(%x%x)(%x%x)")
+                            if r and g and b then
+                                local rr = tonumber(r, 16) / 255
+                                local gg = tonumber(g, 16) / 255
+                                local bb = tonumber(b, 16) / 255
+                                pcall(function() setter(Color3.new(rr, gg, bb), val.Transparency) end)
+                            else
+                                pcall(function() setter(val) end)
+                            end
+                        end
+
+                    elseif type(color_arg) == "table" and color_arg.R and color_arg.G and color_arg.B then
+                        pcall(function() setter(color_arg, val.Transparency) end)
+
+                    else
+                        -- unknown color format, pass whole val
+                        pcall(function() setter(val) end)
+                    end
+
+                else
+                    -- normal values and keybind tables are passed through (setter should handle shape)
+                    pcall(function() setter(val) end)
+                end
+            else
+                -- no setter registered; ignore silently
+            end
         end
     end
 end
